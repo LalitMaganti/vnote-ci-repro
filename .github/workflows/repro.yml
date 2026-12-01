@@ -1,0 +1,232 @@
+name: CI build waste repro (vnote ci-linux.yml)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+    UPSTREAM_SHA: eeea416837b27805f7059e6e0b4c3ce954c21653
+    VNOTE_VER: 4.15.2
+    CMAKE_VER: 3.24.3
+    VNOTE_TESTS: 'ON'
+    CARGO_BUILD_JOBS: 2
+    VNOTE_TEST_RETAINED_GIF_SNAPSHOT: '1'
+
+jobs:
+  build-linux:
+    name: ${{ matrix.arch }} j${{ matrix.jobs }} ${{ matrix.mode }} ${{ matrix.rep }}
+    # Keep x64 on glibc 2.35 (#2748); official ARM64 Qt requires glibc 2.39.
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        os: [ubuntu-22.04]
+        arch: [x64]
+        tool_arch: [x86_64]
+        qt_host: [linux]
+        qt_arch: [linux_gcc_64]
+        minizip_package: [libminizip1]
+        jobs: [2, 4]
+        mode: [untraced, traced]
+        rep: [1, 2]
+        exclude:
+          - mode: traced
+            rep: 2
+
+    steps:
+      # Checks-out your repository under $GITHUB_WORKSPACE.
+      - name: Checkout upstream snapshot
+        run: |
+          git init -q . && git fetch -q --depth 1 https://github.com/vnotex/vnote "$UPSTREAM_SHA"
+          git checkout -q FETCH_HEAD && git log --oneline -1
+      - name: Runner hardware
+        run: nproc; free -g | head -2; lscpu | grep -E 'Model name|Thread|Core|Socket'
+
+      - name: Resolve workspace paths
+        run: echo "CI_WORKSPACE=$(dirname "$GITHUB_WORKSPACE")" >> "$GITHUB_ENV"
+
+      - name: Init Submodules
+        run: |
+          git submodule sync --recursive
+          git -c protocol.version=2 submodule update --init --force --recursive --depth=1
+
+      - name: Install a Fresh CMake
+        run: |
+          wget --no-verbose https://github.com/Kitware/CMake/releases/download/v${CMAKE_VER}/cmake-${CMAKE_VER}-linux-${{ matrix.tool_arch }}.sh
+          chmod +x cmake-${CMAKE_VER}-linux-${{ matrix.tool_arch }}.sh
+          mkdir ${{env.CI_WORKSPACE}}/cmake
+          sudo ./cmake-${CMAKE_VER}-linux-${{ matrix.tool_arch }}.sh --skip-license --prefix=${{env.CI_WORKSPACE}}/cmake
+          sudo rm -f /usr/local/bin/cmake /usr/local/bin/cpack
+          sudo ln -s ${{env.CI_WORKSPACE}}/cmake/bin/cmake /usr/local/bin/cmake
+          sudo ln -s ${{env.CI_WORKSPACE}}/cmake/bin/cpack /usr/local/bin/cpack
+
+      - name: Install linuxdeploy
+        uses: miurahr/install-linuxdeploy-action@v1
+        with:
+          plugins: qt appimage
+
+      - name: Install Dependencies
+        run: |
+          sudo DEBIAN_FRONTEND=noninteractive apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y libfcitx5-qt-dev fcitx-libs-dev extra-cmake-modules libxkbcommon-dev
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tree
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y fuse libxcb-cursor-dev xvfb xauth
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y libssl-dev zlib1g-dev
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y libsecret-1-dev
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y libgl1-mesa-dri libnss3
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ${{ matrix.minizip_package }}
+          test -c /dev/fuse
+          # Permit Chromium's namespace sandbox for the unprofiled AppImage helper.
+          # This changes only the disposable runner, not the packaged application.
+          if [ "${{ matrix.os }}" = "ubuntu-24.04-arm" ] && [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          python3 -m pip config set global.break-system-packages true
+
+      - name: Cache Qt
+        id: cache-qt
+        uses: actions/cache@v4
+        with:
+          path: ${{env.CI_WORKSPACE}}/Qt
+          # The Qt tree also contains OpenSSL compiled on the runner.
+          key: ${{ runner.os }}-${{ matrix.os }}-${{ matrix.arch }}-QtCache-6.10.3-aqt3.3.0
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: 6.10.3
+          aqtversion: ==3.3.0
+          host: ${{ matrix.qt_host }}
+          target: desktop
+          arch: ${{ matrix.qt_arch }}
+          # NOTE: do NOT add qtdeclarative here. It is not an aqt add-on module
+          # for Qt 6 -- it ships inside the base desktop package -- and naming
+          # it makes aqt fail this whole step with "The packages
+          # ['qtdeclarative'] were not found while parsing XML of package
+          # information!", before anything is even configured. Qt6::Qml is
+          # available regardless (qtwebengine depends on it); the
+          # test_pdfviewercore_js registration check below is the gate that
+          # proves it.
+          modules: 'qtwebengine qtwebchannel qtpositioning qtpdf qtimageformats qt5compat qtserialport'
+          cache: 'true'
+          cache-key-prefix: install-qt-action-${{ matrix.os }}-${{ matrix.arch }}-aqt3.3.0
+
+      - name: Compile OpenSSLV3
+        run: |
+          # Qt publishes these architecture-independent sources only under linux_x64.
+          python3 -m aqt install-tool linux desktop tools_opensslv3_src --outputdir "${{env.CI_WORKSPACE}}/Qt"
+          cd "${{env.CI_WORKSPACE}}/Qt/Tools/OpenSSLv3/src"
+          # Match the deployment template on both native architectures.
+          ./Configure --prefix=/usr/local --libdir=lib64
+          make -j2
+          sudo make install
+
+      - name: Create Build Dir
+        run: mkdir build
+        working-directory: ${{env.CI_WORKSPACE}}
+
+      - name: Cache Typst compiler dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{env.CI_WORKSPACE}}/build/typst-cargo
+          key: ${{runner.os}}-${{ matrix.os }}-${{ matrix.arch }}-typst-Rust-1.99.0-${{hashFiles('libs/vtextedit/tools/typst-backend/Cargo.lock')}}
+
+      - name: Install pinned Typst build tools
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal
+          cargo +1.99.0 install cargo-about --locked --version 0.9.2 --features cli
+          # No target filter: offline attribution needs all locked target sources.
+          cargo +1.99.0 fetch --locked --manifest-path Cargo.toml
+        working-directory: ${{github.workspace}}/libs/vtextedit/tools/typst-backend
+
+      - name: Compile fcitxqt5
+        run: |
+          git clone https://github.com/fcitx/fcitx-qt5
+          cd fcitx-qt5
+          # Pin: upstream is unmaintained (last commit 2023-04), so an unpinned
+          # clone buys no fixes and only adds nondeterminism.
+          git checkout c328b03f32a4276d9aeb3213d1f3f959ef6848f2
+          # qt6/platforminputcontext/CMakeLists.txt pulls private Qt Gui headers
+          # in via include_directories(${Qt6Gui_PRIVATE_INCLUDE_DIRS}). Qt 6.10
+          # no longer sets that variable (private headers are exposed only
+          # through the Qt6::GuiPrivate target), so qpa/qplatforminputcontext
+          # plugin_p.h is not found, QPlatformInputContextFactoryInterface_iid
+          # stays undefined and moc fails with: Parse error at "IID".
+          # Link the target explicitly to restore the include path.
+          cat >> qt6/platforminputcontext/CMakeLists.txt <<'PATCH_EOF'
+          find_package(Qt6 REQUIRED COMPONENTS GuiPrivate)
+          target_link_libraries(fcitxplatforminputcontextplugin-qt6 Qt6::GuiPrivate)
+          PATCH_EOF
+          mkdir build && cd build
+          cmake -DENABLE_QT5=OFF -DENABLE_QT6=ON ..
+          make -j2
+          sudo make install
+        working-directory: ${{env.CI_WORKSPACE}}/build
+
+      # A "Compile qt6ct" step used to live here. It was removed because:
+      #   * the upstream it cloned (trialuser02/qt6ct) is archived and includes
+      #     <private/qgenericunixthemes_p.h>, which qtbase commit
+      #     53fb13456fffe8bfd192f9197c6d1703854b49a2 split in Qt 6.10 into
+      #     qgenericunixtheme_p.h / qkdetheme_p.h / qgnometheme_p.h, so it no
+      #     longer compiles against the pinned Qt;
+      #   * its output was never bundled anyway: linuxdeploy-plugin-qt deploys
+      #     only libqxdgdesktopportal.so out of platformthemes/ unless
+      #     DEPLOY_PLATFORM_THEMES is set, and we never set it (see
+      #     src/CPackLinuxDeployQt.cmake.in, which adds libqgtk3.so only).
+      # Do not reintroduce it without also arranging deployment. Contrast with
+      # "Compile fcitxqt5" above, which must stay: platforminputcontexts IS
+      # deployed by deployStandardQtPlugins.
+
+      - name: Configure Project
+        run: |
+          qmake -v
+          cmake --version
+          cmake -DVNOTE_BUILD_TESTS=${VNOTE_TESTS} ${GITHUB_WORKSPACE}
+        working-directory: ${{env.CI_WORKSPACE}}/build
+
+      - name: Write build script (Build Project + test build, as ci-linux.yml)
+        run: |
+          cat > "$RUNNER_TEMP/build.sh" <<'SCRIPT'
+          set -e
+          rm -f "${QT_ROOT_DIR}/plugins/sqldrivers/libqsqlmimer.so"
+          s=$(date +%s)
+          cmake --build . --target pack
+          m=$(date +%s)
+          cmake --build . --target all test_typsteditor
+          e=$(date +%s)
+          echo "PACK $((m-s)) TESTBUILD $((e-m)) TOTAL $((e-s))" > "$RUNNER_TEMP/times.txt"
+          SCRIPT
+      - name: Build (untraced, timed)
+        if: matrix.mode == 'untraced'
+        env:
+          CMAKE_BUILD_PARALLEL_LEVEL: ${{ matrix.jobs }}
+        run: |
+          bash "$RUNNER_TEMP/build.sh"
+          echo "j${{ matrix.jobs }} $(cat $RUNNER_TEMP/times.txt) $(lscpu | grep 'Model name' | sed 's/.*: *//')" | tee -a $GITHUB_STEP_SUMMARY
+          free -g
+        working-directory: ${{env.CI_WORKSPACE}}/build
+      - name: Build (traced)
+        if: matrix.mode == 'traced'
+        uses: LalitMaganti/buildprof@v0.3.0
+        env:
+          CMAKE_BUILD_PARALLEL_LEVEL: ${{ matrix.jobs }}
+        with:
+          artifact-name: vnote-j${{ matrix.jobs }}
+          command: cd "${{env.CI_WORKSPACE}}/build" && bash "$RUNNER_TEMP/build.sh" && cat "$RUNNER_TEMP/times.txt"
+      - name: Install Test Dependencies
+        run: sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends dbus gnome-keyring libglib2.0-bin libsecret-tools openssl
+      - name: Run Tests (as ci-linux.yml, result only)
+        if: matrix.mode == 'untraced' && matrix.rep == 1
+        continue-on-error: true
+        run: |
+          export QT_QPA_PLATFORM=offscreen LC_ALL=C.UTF-8 LANG=C.UTF-8
+          export LD_LIBRARY_PATH="${{env.CI_WORKSPACE}}/build/libs/vtextedit/src:${LD_LIBRARY_PATH:-}"
+          bash "${GITHUB_WORKSPACE}/.github/scripts/run-linux-tests.sh" 2>&1 | tail -25
+        working-directory: ${{env.CI_WORKSPACE}}/build
